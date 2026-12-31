@@ -3,6 +3,7 @@ import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { codeBlock } from 'common-tags';
+import sax from 'sax';
 import type { DirectoryResult } from 'tmp-promise';
 import { dir as tmpDir } from 'tmp-promise';
 import * as httpMock from '~test/http-mock.ts';
@@ -11,8 +12,11 @@ import * as memCache from '../../../util/cache/memory/index.ts';
 import * as packageCache from '../../../util/cache/package/index.ts';
 import * as cacheFs from '../../../util/fs/index.ts';
 import { toSha256 } from '../../../util/hash.ts';
+import type { ReleaseResult } from '../types.ts';
 import { RpmDatasource } from './index.ts';
 import { RpmSqliteMetadataProvider } from './providers/sqlite.ts';
+
+vi.unmock('../../../util/mutex.ts');
 
 const registryUrl = 'https://example.com/repo/repodata/';
 const primaryRegistryUrl = `${registryUrl}#rpmMetadataSource=primary`;
@@ -925,6 +929,119 @@ describe('modules/datasource/rpm/index', () => {
           packageName,
         }),
       ).rejects.toThrowError('Unencoded <');
+    });
+  });
+
+  describe('shared primary.xml index', () => {
+    const zstdFileName = 'somesha256-primary.xml.zst';
+
+    function buildPackage(name: string, ver: string, type = 'rpm'): string {
+      return codeBlock`
+        <package type="${type}">
+          <name>${name}</name>
+          <arch>x86_64</arch>
+          <version epoch="0" ver="${ver}" rel="1.1"/>
+        </package>
+      `;
+    }
+
+    async function mockPrimaryZstdResponse(primaryXml: string): Promise<void> {
+      httpMock
+        .scope(primaryXmlRegistryUrl)
+        .get(`/${zstdFileName}`)
+        .reply(200, await zstdCompress(primaryXml));
+    }
+
+    function mockFreshnessCheck(status: number): void {
+      httpMock
+        .scope(primaryXmlRegistryUrl)
+        .head(`/${zstdFileName}`)
+        .reply(status);
+    }
+
+    function lookup(packageName: string): Promise<ReleaseResult | null> {
+      return rpmDatasource.getReleases({ registryUrl, packageName });
+    }
+
+    beforeEach(() => {
+      mockRepomdResponse({ primaryHref: `repodata/${zstdFileName}` });
+    });
+
+    it('parses primary.xml once for lookups of different packages', async () => {
+      const createStream = vi.spyOn(sax, 'createStream');
+      await mockPrimaryZstdResponse(
+        buildPrimaryXml(
+          [
+            buildPackage('bash', '5.2'),
+            buildPackage('curl', '8.5'),
+            buildPackage('bash', '5.3'),
+            buildPackage('bash', '5.2'),
+            buildPackage('curl', '9.0', 'other'),
+          ].join('\n'),
+        ),
+      );
+      mockFreshnessCheck(304);
+
+      const bash = await lookup('bash');
+      const curl = await lookup('curl');
+      const unknown = await lookup('unknown');
+
+      expect(bash).toEqual({
+        releases: [{ version: '5.2-1.1' }, { version: '5.3-1.1' }],
+      });
+      expect(curl).toEqual({ releases: [{ version: '8.5-1.1' }] });
+      expect(unknown).toBeNull();
+      expect(createStream).toHaveBeenCalledOnce();
+    });
+
+    it('shares one parse between concurrent lookups', async () => {
+      const createStream = vi.spyOn(sax, 'createStream');
+      await mockPrimaryZstdResponse(
+        buildPrimaryXml(
+          [buildPackage('bash', '5.2'), buildPackage('curl', '8.5')].join('\n'),
+        ),
+      );
+      mockFreshnessCheck(304);
+
+      const releases = await Promise.all([lookup('bash'), lookup('curl')]);
+
+      expect(releases).toEqual([
+        { releases: [{ version: '5.2-1.1' }] },
+        { releases: [{ version: '8.5-1.1' }] },
+      ]);
+      expect(createStream).toHaveBeenCalledOnce();
+    });
+
+    it('rebuilds the index when primary.xml is downloaded again', async () => {
+      const createStream = vi.spyOn(sax, 'createStream');
+      await mockPrimaryZstdResponse(
+        buildPrimaryXml(
+          [buildPackage('bash', '5.2'), buildPackage('curl', '8.5')].join('\n'),
+        ),
+      );
+      await lookup('bash');
+      mockFreshnessCheck(200);
+      await mockPrimaryZstdResponse(
+        buildPrimaryXml(
+          [buildPackage('bash', '5.2'), buildPackage('curl', '8.6')].join('\n'),
+        ),
+      );
+
+      const curl = await lookup('curl');
+
+      expect(curl).toEqual({ releases: [{ version: '8.6-1.1' }] });
+      expect(createStream).toHaveBeenCalledTimes(2);
+    });
+
+    it('parses again after a parse error', async () => {
+      const createStream = vi.spyOn(sax, 'createStream');
+      await mockPrimaryZstdResponse('<metadata><%$#package></metadata>');
+      mockFreshnessCheck(304);
+
+      await expect(lookup('bash')).rejects.toThrow('Unencoded <');
+      await expect(lookup('bash')).rejects.toThrow('Unencoded <');
+
+      expect(createStream).toHaveBeenCalledTimes(2);
     });
   });
 
