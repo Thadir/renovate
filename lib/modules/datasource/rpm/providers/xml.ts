@@ -2,14 +2,19 @@ import sax from 'sax';
 import { logger } from '../../../../logger/index.ts';
 import * as memCache from '../../../../util/cache/memory/index.ts';
 import { buildCacheKey } from '../../../../util/cache/package/key.ts';
+import { withCache } from '../../../../util/cache/package/with-cache.ts';
 import * as fs from '../../../../util/fs/index.ts';
 import type { Http } from '../../../../util/http/index.ts';
+import { regEx } from '../../../../util/regex.ts';
 import type { ReleaseResult } from '../../types.ts';
+import { datasource } from '../common.ts';
 import {
   buildReleaseResult,
   formatRpmVersion,
   getCachedDecompressedFile,
 } from './common.ts';
+
+const checksumFileRegex = regEx(/\/[a-f\d]{32,128}-primary\.xml(?:\.\w+)?$/);
 
 type RpmPackageIndex = Map<string, Set<string>>;
 
@@ -46,19 +51,32 @@ export class RpmXmlMetadataProvider {
    * Returns the versions of every package in the primary.xml, parsed once per file and shared between lookups.
    */
   private async getIndex(primaryUrl: string): Promise<RpmPackageIndex> {
-    const primaryXmlFile = await getCachedDecompressedFile(
-      this.http,
-      primaryUrl,
-      'xml',
-    );
+    if (checksumFileRegex.test(primaryUrl)) {
+      return await this.getSharedIndex(primaryUrl, 'checksum', () =>
+        this.getPersistedIndex(primaryUrl),
+      );
+    }
+
+    const primaryXmlFile = await this.getPrimaryXmlFile(primaryUrl);
     const stats = await fs.statCacheFile(primaryXmlFile);
     const fileId = `${stats?.ino}:${stats?.mtimeMs}:${stats?.size}`;
+
+    return await this.getSharedIndex(primaryUrl, fileId, () =>
+      this.parseIndex(primaryUrl, primaryXmlFile),
+    );
+  }
+
+  private async getSharedIndex(
+    primaryUrl: string,
+    fileId: string,
+    loadIndex: () => Promise<RpmPackageIndex>,
+  ): Promise<RpmPackageIndex> {
     const cacheKey = buildCacheKey('rpm-primary-index', primaryUrl);
 
     // No await between get and set, otherwise concurrent lookups would each start a parse.
     let cached = memCache.get<CachedRpmPackageIndex | undefined>(cacheKey);
     if (cached?.fileId !== fileId) {
-      cached = { fileId, index: this.parseIndex(primaryUrl, primaryXmlFile) };
+      cached = { fileId, index: loadIndex() };
       memCache.set(cacheKey, cached);
     }
 
@@ -68,6 +86,38 @@ export class RpmXmlMetadataProvider {
       memCache.set(cacheKey, undefined);
       throw err;
     }
+  }
+
+  /**
+   * Keeps the index in the package cache. Only for URLs with a checksum, because their content never changes.
+   */
+  private async getPersistedIndex(
+    primaryUrl: string,
+  ): Promise<RpmPackageIndex> {
+    const entries = await withCache(
+      {
+        namespace: `datasource-${datasource}`,
+        key: buildCacheKey('primary-index', primaryUrl),
+        ttlMinutes: 7 * 24 * 60,
+        public: true,
+      },
+      async () => {
+        const primaryXmlFile = await this.getPrimaryXmlFile(primaryUrl);
+        const index = await this.parseIndex(primaryUrl, primaryXmlFile);
+        return Array.from(index, ([name, versions]): [string, string[]] => [
+          name,
+          [...versions],
+        ]);
+      },
+    );
+
+    return new Map(
+      entries.map(([name, versions]) => [name, new Set(versions)]),
+    );
+  }
+
+  private getPrimaryXmlFile(primaryUrl: string): Promise<string> {
+    return getCachedDecompressedFile(this.http, primaryUrl, 'xml');
   }
 
   private async parseIndex(

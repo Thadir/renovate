@@ -1045,6 +1045,45 @@ describe('modules/datasource/rpm/index', () => {
     });
   });
 
+  it('keeps the index of a primary.xml with a checksum in its name between runs', async () => {
+    const createStream = vi.spyOn(sax, 'createStream');
+    const fileName = `${toSha256('primary')}-primary.xml.zst`;
+    mockRepomdResponse({ primaryHref: `repodata/${fileName}` });
+    httpMock
+      .scope(primaryXmlRegistryUrl)
+      .get(`/${fileName}`)
+      .reply(
+        200,
+        await zstdCompress(
+          buildPrimaryXml(codeBlock`
+            <package type="rpm">
+              <name>bash</name>
+              <version epoch="0" ver="5.2" rel="1.1"/>
+            </package>
+            <package type="rpm">
+              <name>curl</name>
+              <version epoch="0" ver="8.5" rel="1.1"/>
+            </package>
+          `),
+        ),
+      );
+
+    const bash = await rpmDatasource.getReleases({
+      registryUrl,
+      packageName: 'bash',
+    });
+    memCache.reset();
+    memCache.init();
+    const curl = await new RpmDatasource().getReleases({
+      registryUrl,
+      packageName: 'curl',
+    });
+
+    expect(bash).toEqual({ releases: [{ version: '5.2-1.1' }] });
+    expect(curl).toEqual({ releases: [{ version: '8.5-1.1' }] });
+    expect(createStream).toHaveBeenCalledOnce();
+  });
+
   describe('getReleases', () => {
     it('returns null if registryUrl is not provided', async () => {
       const releases = await rpmDatasource.getReleases({

@@ -140,6 +140,7 @@ In real-world scenarios, the decompressed `primary.xml` file from an RPM reposit
 To handle this efficiently, the XML fallback uses streaming XML parsing, which processes the file incrementally and avoids loading the entire XML into memory.
 Renovate parses each `primary.xml` once per repository run and answers all package lookups from that result.
 It only keeps the package names and versions in memory.
+If the file name contains a checksum, like `<SHA256>-primary.xml.gz`, Renovate also stores that result in the package cache for 7 days, so other repositories and later runs can use it.
 
 Streaming XML parsing is a practical solution for large files in Node.js, but for extremely large or complex cases (e.g., files exceeding ~512MB), you may still encounter memory or performance issues.
 For such scenarios, consider using more robust approaches such as native modules, optimized SAX parsers, or external tools.
